@@ -3,14 +3,19 @@ package runner
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/iabasraza/lucid/internal/cache"
 	"github.com/iabasraza/lucid/internal/dag"
 )
 
 func TestRunnerParallelAndEarlyStart(t *testing.T) {
+	// `fast` completes quickly and unlocks `after_fast` immediately without waiting
+	// for `slow` (proves dependency-driven scheduling, not a naive wave barrier).
 	p := &dag.Pipeline{
 		Name: "early-start",
 		Steps: []dag.Step{
@@ -157,5 +162,86 @@ func TestPrefixedWriterPartialAndTrailingLines(t *testing.T) {
 	want := "[step] hello\n[step] world\n"
 	if out.String() != want {
 		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestRunnerCacheHitRestoreAndInvalidation(t *testing.T) {
+	workDir := t.TempDir()
+	cs, err := cache.Open(filepath.Join(workDir, ".lucid", "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inFile := filepath.Join(workDir, "input.txt")
+	if err := os.WriteFile(inFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &dag.Pipeline{
+		Name: "cached-dag",
+		Steps: []dag.Step{
+			{
+				ID:      "gen",
+				Inputs:  []string{"input.txt"},
+				Outputs: []string{"artifact.txt"},
+				Run:     "cat input.txt > artifact.txt && echo ran-gen",
+			},
+			{
+				ID:      "use",
+				Needs:   []string{"gen"},
+				Inputs:  []string{"artifact.txt"},
+				Outputs: []string{"final.txt"},
+				Run:     "echo done:$(cat artifact.txt) > final.txt && echo ran-use",
+			},
+		},
+	}
+	g, err := dag.Build(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: both execute and populate cache.
+	var buf1 bytes.Buffer
+	r := New(Options{MaxParallel: 2, WorkDir: workDir, Output: &buf1, Cache: cs})
+	res1, err := r.Run(context.Background(), g)
+	if err != nil || !res1.OK() {
+		t.Fatalf("run 1 failed: %v %+v", err, res1)
+	}
+	if res1.Steps["gen"].Status != StatusSucceeded || res1.Steps["use"].Status != StatusSucceeded {
+		t.Fatalf("expected both succeeded on run 1: %+v", res1.Steps)
+	}
+
+	// Delete generated outputs; Run 2 must restore from cache without running commands.
+	_ = os.Remove(filepath.Join(workDir, "artifact.txt"))
+	_ = os.Remove(filepath.Join(workDir, "final.txt"))
+
+	var buf2 bytes.Buffer
+	r2 := New(Options{MaxParallel: 2, WorkDir: workDir, Output: &buf2, Cache: cs})
+	res2, err := r2.Run(context.Background(), g)
+	if err != nil || !res2.OK() {
+		t.Fatalf("run 2 failed: %v %+v", err, res2)
+	}
+	if res2.Steps["gen"].Status != StatusCached || res2.Steps["use"].Status != StatusCached {
+		t.Fatalf("expected both cached on run 2: %+v", res2.Steps)
+	}
+	if strings.Contains(buf2.String(), "ran-gen") || strings.Contains(buf2.String(), "ran-use") {
+		t.Fatalf("cached step unexpectedly executed:\n%s", buf2.String())
+	}
+	data, err := os.ReadFile(filepath.Join(workDir, "final.txt"))
+	if err != nil || strings.TrimSpace(string(data)) != "done:hello" {
+		t.Fatalf("unexpected restored artifact: %q (%v)", data, err)
+	}
+
+	// Modify input.txt; Run 3 must invalidate BOTH gen and downstream use.
+	if err := os.WriteFile(inFile, []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf3 bytes.Buffer
+	r3 := New(Options{MaxParallel: 2, WorkDir: workDir, Output: &buf3, Cache: cs})
+	res3, err := r3.Run(context.Background(), g)
+	if err != nil || !res3.OK() {
+		t.Fatalf("run 3 failed: %v %+v", err, res3)
+	}
+	if res3.Steps["gen"].Status != StatusSucceeded || res3.Steps["use"].Status != StatusSucceeded {
+		t.Fatalf("expected both invalidated on run 3: %+v", res3.Steps)
 	}
 }

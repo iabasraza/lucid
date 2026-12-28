@@ -28,6 +28,8 @@ type Step struct {
 	Needs   []string          `yaml:"needs,omitempty"`
 	Env     map[string]string `yaml:"env,omitempty"`
 	Timeout string            `yaml:"timeout,omitempty"`
+	Inputs  []string          `yaml:"inputs,omitempty"`
+	Outputs []string          `yaml:"outputs,omitempty"`
 
 	// ParsedTimeout is populated during Validate (zero means no step timeout).
 	ParsedTimeout time.Duration `yaml:"-"`

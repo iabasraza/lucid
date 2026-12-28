@@ -1,5 +1,5 @@
 // Package runner executes validated DAG pipelines concurrently with live log
-// prefixing, timeouts, and process-group cancellation.
+// prefixing, content-addressable caching, timeouts, and process-group cancellation.
 package runner
 
 import (
@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/iabasraza/lucid/internal/cache"
 	"github.com/iabasraza/lucid/internal/dag"
 )
 
@@ -23,6 +24,7 @@ type Status string
 
 const (
 	StatusSucceeded Status = "succeeded"
+	StatusCached    Status = "cached"
 	StatusFailed    Status = "failed"
 	StatusTimedOut  Status = "timed_out"
 	StatusCancelled Status = "cancelled"
@@ -35,6 +37,7 @@ type StepResult struct {
 	Status   Status
 	ExitCode int
 	Duration time.Duration
+	CacheKey string
 	Err      error
 }
 
@@ -46,10 +49,10 @@ type RunResult struct {
 	Duration time.Duration
 }
 
-// OK reports whether every step succeeded.
+// OK reports whether every step succeeded or hit cache.
 func (r *RunResult) OK() bool {
 	for _, res := range r.Steps {
-		if res.Status != StatusSucceeded {
+		if res.Status != StatusSucceeded && res.Status != StatusCached {
 			return false
 		}
 	}
@@ -62,6 +65,8 @@ type Options struct {
 	WorkDir     string
 	Output      io.Writer
 	FailFast    bool
+	Cache       *cache.Store
+	NoCache     bool
 }
 
 // Runner executes a dag.Graph using a dependency-driven event loop.
@@ -103,6 +108,7 @@ func (r *Runner) Run(ctx context.Context, g *dag.Graph) (*RunResult, error) {
 
 	remainingDeps := make(map[string]int, len(g.Steps))
 	upstreamFailed := make(map[string]bool, len(g.Steps))
+	stepKeys := make(map[string]string, len(g.Steps))
 	var ready []string
 	for id, deg := range g.InDegree {
 		remainingDeps[id] = deg
@@ -139,9 +145,13 @@ func (r *Runner) Run(ctx context.Context, g *dag.Graph) (*RunResult, error) {
 
 	launch := func(id string) {
 		step := g.Steps[id]
+		upKeys := make(map[string]string, len(step.Needs))
+		for _, dep := range step.Needs {
+			upKeys[dep] = stepKeys[dep]
+		}
 		running++
 		go func() {
-			doneCh <- r.execStep(runCtx, g.Pipeline, step, maxIDLen, log)
+			doneCh <- r.execStep(runCtx, g.Pipeline, step, upKeys, maxIDLen, log)
 		}()
 	}
 
@@ -173,13 +183,17 @@ func (r *Runner) Run(ctx context.Context, g *dag.Graph) (*RunResult, error) {
 		res := <-doneCh
 		running--
 		results[res.ID] = res
+		if res.CacheKey != "" {
+			stepKeys[res.ID] = res.CacheKey
+		}
 
-		if res.Status != StatusSucceeded && r.opts.FailFast {
+		ok := res.Status == StatusSucceeded || res.Status == StatusCached
+		if !ok && r.opts.FailFast {
 			cancelRun()
 		}
 
 		for _, child := range g.Dependents[res.ID] {
-			if res.Status != StatusSucceeded {
+			if !ok {
 				upstreamFailed[child] = true
 			}
 			remainingDeps[child]--
@@ -204,10 +218,45 @@ func (r *Runner) Run(ctx context.Context, g *dag.Graph) (*RunResult, error) {
 	}, nil
 }
 
-func (r *Runner) execStep(parent context.Context, p *dag.Pipeline, step dag.Step, maxIDLen int, log *sharedLog) StepResult {
+func (r *Runner) execStep(parent context.Context, p *dag.Pipeline, step dag.Step, upstreamKeys map[string]string, maxIDLen int, log *sharedLog) StepResult {
 	start := time.Now()
 	outPrefix := formatPrefix(step.ID, maxIDLen, false)
 	errPrefix := formatPrefix(step.ID, maxIDLen, true)
+
+	workDir := r.opts.WorkDir
+	if workDir == "" {
+		if wd, err := os.Getwd(); err == nil {
+			workDir = wd
+		}
+	}
+
+	cacheEnabled := r.opts.Cache != nil && !r.opts.NoCache && (len(step.Inputs) > 0 || len(step.Outputs) > 0)
+	var cacheKey string
+	if cacheEnabled {
+		key, err := cache.ComputeKey(workDir, p, step, upstreamKeys)
+		if err != nil {
+			log.writeLine(errPrefix, fmt.Appendf(nil, "CACHE KEY ERROR: %v (running uncached)", err))
+			cacheEnabled = false
+		} else {
+			cacheKey = key
+			if n, hit, err := r.opts.Cache.Restore(cacheKey, workDir); err != nil {
+				log.writeLine(errPrefix, fmt.Appendf(nil, "CACHE RESTORE ERROR: %v (running uncached)", err))
+			} else if hit {
+				dur := time.Since(start)
+				msg := fmt.Sprintf("CACHED (%s) in %s", cacheKey[:8], dur.Round(time.Millisecond))
+				if n > 0 {
+					msg = fmt.Sprintf("CACHED (%s, restored %d file(s)) in %s", cacheKey[:8], n, dur.Round(time.Millisecond))
+				}
+				log.writeLine(outPrefix, []byte(msg))
+				return StepResult{
+					ID:       step.ID,
+					Status:   StatusCached,
+					Duration: dur,
+					CacheKey: cacheKey,
+				}
+			}
+		}
+	}
 
 	log.writeLine(outPrefix, []byte("START "+step.Run))
 
@@ -219,6 +268,8 @@ func (r *Runner) execStep(parent context.Context, p *dag.Pipeline, step dag.Step
 	}
 
 	cmd := exec.CommandContext(stepCtx, "sh", "-c", step.Run)
+	// Put the shell and any child processes it spawns into their own process group
+	// so cancellation kills the entire tree instead of leaving orphan processes.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -228,7 +279,7 @@ func (r *Runner) execStep(parent context.Context, p *dag.Pipeline, step dag.Step
 	}
 	cmd.WaitDelay = 2 * time.Second
 
-	if dir := resolveDir(r.opts.WorkDir, step.Dir); dir != "" {
+	if dir := resolveDir(workDir, step.Dir); dir != "" {
 		cmd.Dir = dir
 	}
 
@@ -247,12 +298,20 @@ func (r *Runner) execStep(parent context.Context, p *dag.Pipeline, step dag.Step
 	res := StepResult{
 		ID:       step.ID,
 		Duration: dur,
+		CacheKey: cacheKey,
 		Err:      err,
 	}
 
 	switch {
 	case err == nil:
 		res.Status = StatusSucceeded
+		if cacheEnabled && cacheKey != "" {
+			if n, cerr := r.opts.Cache.Save(cacheKey, step.ID, workDir, step.Outputs); cerr != nil {
+				log.writeLine(errPrefix, fmt.Appendf(nil, "CACHE SAVE ERROR: %v", cerr))
+			} else if n > 0 {
+				log.writeLine(outPrefix, fmt.Appendf(nil, "SAVED %d output file(s) to cache (%s)", n, cacheKey[:8]))
+			}
+		}
 		log.writeLine(outPrefix, fmt.Appendf(nil, "DONE in %s", dur.Round(time.Millisecond)))
 	case step.ParsedTimeout > 0 && errors.Is(stepCtx.Err(), context.DeadlineExceeded):
 		res.Status = StatusTimedOut

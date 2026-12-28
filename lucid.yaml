@@ -6,22 +6,38 @@ env:
 steps:
   - id: vet
     name: Go Vet
+    inputs:
+      - go.mod
+      - cmd
+      - internal
     run: go vet ./...
     timeout: 60s
 
   - id: test
     name: Go Test
+    inputs:
+      - go.mod
+      - cmd
+      - internal
     run: CGO_ENABLED=1 go test -race -v ./...
     timeout: 120s
 
   - id: build
     name: Build Binary
     needs: [vet, test]
-    run: go build -o /tmp/lucid-check ./cmd/lucid && echo "built /tmp/lucid-check"
+    inputs:
+      - go.mod
+      - cmd
+      - internal
+    outputs:
+      - .lucid/out/lucid
+    run: mkdir -p .lucid/out && go build -o .lucid/out/lucid ./cmd/lucid
     timeout: 60s
 
   - id: smoke
     name: Smoke Test
     needs: [build]
-    run: /tmp/lucid-check version && rm -f /tmp/lucid-check
+    inputs:
+      - .lucid/out/lucid
+    run: ./.lucid/out/lucid version
     timeout: 15s
