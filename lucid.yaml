@@ -1,0 +1,27 @@
+name: lucid-self-check
+
+env:
+  CGO_ENABLED: "0"
+
+steps:
+  - id: vet
+    name: Go Vet
+    run: go vet ./...
+    timeout: 60s
+
+  - id: test
+    name: Go Test
+    run: CGO_ENABLED=1 go test -race -v ./...
+    timeout: 120s
+
+  - id: build
+    name: Build Binary
+    needs: [vet, test]
+    run: go build -o /tmp/lucid-check ./cmd/lucid && echo "built /tmp/lucid-check"
+    timeout: 60s
+
+  - id: smoke
+    name: Smoke Test
+    needs: [build]
+    run: /tmp/lucid-check version && rm -f /tmp/lucid-check
+    timeout: 15s

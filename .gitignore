@@ -1,0 +1,20 @@
+# Binaries
+/lucid
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Artifacts & cache (M2+)
+/.lucid/
+
+# Test & coverage output
+*.test
+*.out
+coverage.txt
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
