@@ -1,0 +1,563 @@
+package broker
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/iabasraza/lucid/internal/dag"
+)
+
+var (
+	// ErrRunNotFound is returned when a run ID does not exist.
+	ErrRunNotFound = errors.New("run not found")
+	// ErrJobNotFound is returned when a job ID does not exist.
+	ErrJobNotFound = errors.New("job not found")
+	// ErrLeaseMismatch is returned when a worker presents a stale or invalid lease ID.
+	ErrLeaseMismatch = errors.New("invalid or expired lease")
+)
+
+const (
+	// DefaultLeaseTTL is how long a worker may hold a job without heartbeating.
+	DefaultLeaseTTL = 15 * time.Second
+	// DefaultMaxAttempts is the total attempts allowed per job before failing.
+	DefaultMaxAttempts = 2
+
+	subscriberBufSize = 256
+)
+
+// Options configures Broker behavior.
+type Options struct {
+	LeaseTTL    time.Duration
+	MaxAttempts int
+}
+
+type runState struct {
+	run             *Run
+	dependents      map[string][]string // stepID -> child stepIDs
+	remainingDeps   map[string]int      // stepID -> unfinished parent count
+	upstreamFailed  map[string]bool
+	cancelRequested bool
+	logs            []LogEvent
+	nextSeq         int64
+	subs            map[chan LogEvent]struct{}
+}
+
+// Broker coordinates pipeline runs, dispatches leased jobs to workers,
+// tracks heartbeats, re-queues expired leases, and fans out log events.
+type Broker struct {
+	mu          sync.Mutex
+	leaseTTL    time.Duration
+	maxAttempts int
+
+	runs    map[string]*runState
+	runList []string            // newest last
+	jobs    map[string]*jobRef  // jobID -> owning run + job
+	queue   []string            // FIFO slice of queued jobIDs
+	workers map[string]time.Time
+
+	runsTotal      uint64
+	jobsSucceeded  uint64
+	jobsFailed     uint64
+	leasesRequeued uint64
+	logEventsTotal uint64
+}
+
+type jobRef struct {
+	rs  *runState
+	job *Job
+}
+
+// New constructs a Broker with sensible defaults.
+func New(opts Options) *Broker {
+	if opts.LeaseTTL <= 0 {
+		opts.LeaseTTL = DefaultLeaseTTL
+	}
+	if opts.MaxAttempts <= 0 {
+		opts.MaxAttempts = DefaultMaxAttempts
+	}
+	return &Broker{
+		leaseTTL:    opts.LeaseTTL,
+		maxAttempts: opts.MaxAttempts,
+		runs:        make(map[string]*runState),
+		jobs:        make(map[string]*jobRef),
+		workers:     make(map[string]time.Time),
+	}
+}
+
+// Submit registers a validated DAG as a new Run and enqueues its root jobs.
+func (b *Broker) Submit(g *dag.Graph) (*Run, error) {
+	if g == nil {
+		return nil, errors.New("graph cannot be nil")
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	runID := "run-" + randomID(6)
+	now := time.Now().UTC()
+	run := &Run{
+		ID:           runID,
+		PipelineName: g.Pipeline.Name,
+		Status:       RunPending,
+		CreatedAt:    now,
+		Order:        slices.Clone(g.Order),
+		Jobs:         make(map[string]*Job, len(g.Steps)),
+	}
+	rs := &runState{
+		run:            run,
+		dependents:     make(map[string][]string, len(g.Dependents)),
+		remainingDeps:  make(map[string]int, len(g.InDegree)),
+		upstreamFailed: make(map[string]bool, len(g.Steps)),
+		subs:           make(map[chan LogEvent]struct{}),
+	}
+	for k, v := range g.Dependents {
+		rs.dependents[k] = slices.Clone(v)
+	}
+	for k, v := range g.InDegree {
+		rs.remainingDeps[k] = v
+	}
+
+	for _, stepID := range g.Order {
+		step := g.Steps[stepID]
+		env := make(map[string]string, len(g.Pipeline.Env)+len(step.Env))
+		maps.Copy(env, g.Pipeline.Env)
+		maps.Copy(env, step.Env)
+
+		job := &Job{
+			ID:          "job-" + randomID(6),
+			RunID:       runID,
+			StepID:      step.ID,
+			Command:     step.Run,
+			Dir:         step.Dir,
+			Env:         env,
+			Timeout:     step.ParsedTimeout,
+			Needs:       slices.Clone(step.Needs),
+			MaxAttempts: b.maxAttempts,
+			Status:      JobWaiting,
+		}
+		run.Jobs[step.ID] = job
+		b.jobs[job.ID] = &jobRef{rs: rs, job: job}
+
+		if rs.remainingDeps[step.ID] == 0 {
+			job.Status = JobQueued
+			b.queue = append(b.queue, job.ID)
+		}
+	}
+
+	b.runs[runID] = rs
+	b.runList = append(b.runList, runID)
+	b.runsTotal++
+	b.emitLocked(rs, "", "", "system", fmt.Sprintf("submitted pipeline %q (%d jobs)", run.PipelineName, len(run.Jobs)))
+	return cloneRun(run), nil
+}
+
+// Claim leases the next queued job to workerID, or returns (nil, false) if empty.
+func (b *Broker) Claim(workerID string) (*Job, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := time.Now().UTC()
+	if workerID != "" {
+		b.workers[workerID] = now
+	}
+
+	for len(b.queue) > 0 {
+		jobID := b.queue[0]
+		b.queue = b.queue[1:]
+
+		ref, ok := b.jobs[jobID]
+		if !ok || ref.job.Status != JobQueued {
+			continue
+		}
+
+		ref.job.Status = JobLeased
+		ref.job.WorkerID = workerID
+		ref.job.LeaseID = "lease-" + randomID(6)
+		ref.job.LeaseUntil = now.Add(b.leaseTTL)
+		ref.job.Attempt++
+		if ref.job.StartedAt.IsZero() {
+			ref.job.StartedAt = now
+		}
+		if ref.rs.run.Status == RunPending {
+			ref.rs.run.Status = RunRunning
+		}
+
+		b.emitLocked(ref.rs, ref.job.ID, ref.job.StepID, "system",
+			fmt.Sprintf("leased to worker %s (attempt %d/%d)", workerID, ref.job.Attempt, ref.job.MaxAttempts))
+		return cloneJob(ref.job), true
+	}
+
+	return nil, false
+}
+
+// Heartbeat renews a leased job's expiration and reports whether cancellation was requested.
+func (b *Broker) Heartbeat(jobID, leaseID, workerID string) (HeartbeatResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ref, ok := b.jobs[jobID]
+	if !ok {
+		return HeartbeatResponse{}, ErrJobNotFound
+	}
+	if ref.job.Status != JobLeased || ref.job.LeaseID != leaseID {
+		return HeartbeatResponse{}, ErrLeaseMismatch
+	}
+	now := time.Now().UTC()
+	ref.job.LeaseUntil = now.Add(b.leaseTTL)
+	if workerID != "" {
+		b.workers[workerID] = now
+	}
+	return HeartbeatResponse{OK: true, Cancelled: ref.rs.cancelRequested}, nil
+}
+
+// AppendLog records a log line for a currently leased job and broadcasts it to subscribers.
+func (b *Broker) AppendLog(jobID, leaseID, stream, line string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ref, ok := b.jobs[jobID]
+	if !ok {
+		return ErrJobNotFound
+	}
+	if ref.job.Status != JobLeased || ref.job.LeaseID != leaseID {
+		return ErrLeaseMismatch
+	}
+	if stream != "stdout" && stream != "stderr" {
+		stream = "stdout"
+	}
+	b.emitLocked(ref.rs, ref.job.ID, ref.job.StepID, stream, line)
+	return nil
+}
+
+// Complete finalizes a leased job and unlocks or skips dependent steps.
+func (b *Broker) Complete(jobID, leaseID string, req CompleteRequest) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ref, ok := b.jobs[jobID]
+	if !ok {
+		return ErrJobNotFound
+	}
+	if ref.job.Status != JobLeased || ref.job.LeaseID != leaseID {
+		return ErrLeaseMismatch
+	}
+	if !req.Status.isTerminal() || req.Status == JobSkipped {
+		return fmt.Errorf("invalid terminal job status %q", req.Status)
+	}
+
+	now := time.Now().UTC()
+	ref.job.Status = req.Status
+	ref.job.ExitCode = req.ExitCode
+	ref.job.Error = req.Error
+	ref.job.FinishedAt = now
+	ref.job.LeaseID = ""
+	ref.job.LeaseUntil = time.Time{}
+
+	if req.Status == JobSucceeded {
+		b.jobsSucceeded++
+	} else {
+		b.jobsFailed++
+	}
+
+	b.emitLocked(ref.rs, ref.job.ID, ref.job.StepID, "system",
+		fmt.Sprintf("finished with status=%s exit=%d", req.Status, req.ExitCode))
+
+	b.advanceLocked(ref.rs, ref.job.StepID, req.Status == JobSucceeded, now)
+	return nil
+}
+
+// CancelRun requests cancellation of all waiting, queued, and leased jobs in runID.
+func (b *Broker) CancelRun(runID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	rs, ok := b.runs[runID]
+	if !ok {
+		return ErrRunNotFound
+	}
+	if rs.run.Status == RunSucceeded || rs.run.Status == RunFailed || rs.run.Status == RunCancelled {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	rs.cancelRequested = true
+	b.emitLocked(rs, "", "", "system", "cancellation requested")
+
+	for _, stepID := range rs.run.Order {
+		job := rs.run.Jobs[stepID]
+		if job.Status == JobQueued || job.Status == JobWaiting {
+			job.Status = JobCancelled
+			job.FinishedAt = now
+			job.Error = "run cancelled"
+			b.emitLocked(rs, job.ID, job.StepID, "system", "cancelled before start")
+		}
+	}
+	b.maybeFinishRunLocked(rs, now)
+	return nil
+}
+
+// ReapExpiredLeases re-queues leased jobs whose workers stopped heartbeating,
+// or fails them once MaxAttempts is exhausted.
+func (b *Broker) ReapExpiredLeases(now time.Time) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	reaped := 0
+	for _, ref := range b.jobs {
+		job := ref.job
+		if job.Status != JobLeased || now.Before(job.LeaseUntil) {
+			continue
+		}
+		reaped++
+		prevWorker := job.WorkerID
+		job.LeaseID = ""
+		job.LeaseUntil = time.Time{}
+
+		if ref.rs.cancelRequested {
+			job.Status = JobCancelled
+			job.FinishedAt = now
+			job.Error = "run cancelled (lease expired)"
+			b.emitLocked(ref.rs, job.ID, job.StepID, "system", "cancelled after lease expiry")
+			b.advanceLocked(ref.rs, job.StepID, false, now)
+			continue
+		}
+
+		if job.Attempt < job.MaxAttempts {
+			job.Status = JobQueued
+			job.WorkerID = ""
+			b.queue = append(b.queue, job.ID)
+			b.leasesRequeued++
+			b.emitLocked(ref.rs, job.ID, job.StepID, "system",
+				fmt.Sprintf("lease expired for worker %s; re-queued (attempt %d/%d)", prevWorker, job.Attempt, job.MaxAttempts))
+		} else {
+			job.Status = JobFailed
+			job.FinishedAt = now
+			job.Error = fmt.Sprintf("worker %s lease expired after %d attempts", prevWorker, job.Attempt)
+			b.jobsFailed++
+			b.emitLocked(ref.rs, job.ID, job.StepID, "system", job.Error)
+			b.advanceLocked(ref.rs, job.StepID, false, now)
+		}
+	}
+	return reaped
+}
+
+// RunLeaseReaper periodically checks for expired worker leases until ctx is cancelled.
+func (b *Broker) RunLeaseReaper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			b.ReapExpiredLeases(now.UTC())
+		}
+	}
+}
+
+// GetRun returns a safe copy of runID.
+func (b *Broker) GetRun(runID string) (*Run, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rs, ok := b.runs[runID]
+	if !ok {
+		return nil, ErrRunNotFound
+	}
+	return cloneRun(rs.run), nil
+}
+
+// ListRuns returns safe copies of all runs, newest first.
+func (b *Broker) ListRuns() []*Run {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*Run, 0, len(b.runList))
+	for i := len(b.runList) - 1; i >= 0; i-- {
+		out = append(out, cloneRun(b.runs[b.runList[i]].run))
+	}
+	return out
+}
+
+// Subscribe returns existing log history for runID plus a live event channel
+// and an unsubscribe function the caller must defer.
+func (b *Broker) Subscribe(runID string) ([]LogEvent, <-chan LogEvent, func(), error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	rs, ok := b.runs[runID]
+	if !ok {
+		return nil, nil, nil, ErrRunNotFound
+	}
+
+	history := slices.Clone(rs.logs)
+	ch := make(chan LogEvent, subscriberBufSize)
+	rs.subs[ch] = struct{}{}
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(rs.subs, ch)
+			close(ch)
+			b.mu.Unlock()
+		})
+	}
+	return history, ch, unsub, nil
+}
+
+// Stats returns a point-in-time snapshot of broker counters.
+func (b *Broker) Stats() Stats {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	st := Stats{
+		RunsTotal:      b.runsTotal,
+		JobsSucceeded:  b.jobsSucceeded,
+		JobsFailed:     b.jobsFailed,
+		LeasesRequeued: b.leasesRequeued,
+		WorkersSeen:    len(b.workers),
+		LogEventsTotal: b.logEventsTotal,
+	}
+	for _, rs := range b.runs {
+		if rs.run.Status == RunPending || rs.run.Status == RunRunning {
+			st.RunsActive++
+		}
+	}
+	for _, ref := range b.jobs {
+		switch ref.job.Status {
+		case JobQueued:
+			st.JobsQueued++
+		case JobLeased:
+			st.JobsLeased++
+		}
+	}
+	return st
+}
+
+func (b *Broker) advanceLocked(rs *runState, finishedStepID string, succeeded bool, now time.Time) {
+	var skip func(stepID string, reason string)
+	skip = func(stepID string, reason string) {
+		j := rs.run.Jobs[stepID]
+		if j.Status.isTerminal() {
+			return
+		}
+		j.Status = JobSkipped
+		j.FinishedAt = now
+		j.Error = reason
+		b.emitLocked(rs, j.ID, j.StepID, "system", "SKIPPED ("+reason+")")
+		for _, child := range rs.dependents[stepID] {
+			rs.upstreamFailed[child] = true
+			rs.remainingDeps[child]--
+			if rs.remainingDeps[child] == 0 {
+				skip(child, "upstream step failed")
+			}
+		}
+	}
+
+	for _, child := range rs.dependents[finishedStepID] {
+		if !succeeded {
+			rs.upstreamFailed[child] = true
+		}
+		rs.remainingDeps[child]--
+		if rs.remainingDeps[child] != 0 {
+			continue
+		}
+		childJob := rs.run.Jobs[child]
+		if childJob.Status.isTerminal() {
+			continue
+		}
+		if rs.cancelRequested {
+			skip(child, "run cancelled")
+		} else if rs.upstreamFailed[child] {
+			skip(child, "upstream step failed")
+		} else {
+			childJob.Status = JobQueued
+			b.queue = append(b.queue, childJob.ID)
+		}
+	}
+
+	b.maybeFinishRunLocked(rs, now)
+}
+
+func (b *Broker) maybeFinishRunLocked(rs *runState, now time.Time) {
+	allDone := true
+	anyFailed := false
+	for _, j := range rs.run.Jobs {
+		if !j.Status.isTerminal() {
+			allDone = false
+			break
+		}
+		if j.Status == JobFailed || j.Status == JobTimedOut {
+			anyFailed = true
+		}
+	}
+	if !allDone {
+		return
+	}
+
+	rs.run.FinishedAt = now
+	switch {
+	case rs.cancelRequested:
+		rs.run.Status = RunCancelled
+	case anyFailed:
+		rs.run.Status = RunFailed
+	default:
+		rs.run.Status = RunSucceeded
+	}
+	b.emitLocked(rs, "", "", "system", fmt.Sprintf("run finished with status=%s", rs.run.Status))
+}
+
+func (b *Broker) emitLocked(rs *runState, jobID, stepID, stream, line string) {
+	rs.nextSeq++
+	ev := LogEvent{
+		Seq:       rs.nextSeq,
+		RunID:     rs.run.ID,
+		JobID:     jobID,
+		StepID:    stepID,
+		Stream:    stream,
+		Line:      line,
+		Timestamp: time.Now().UTC(),
+	}
+	rs.logs = append(rs.logs, ev)
+	b.logEventsTotal++
+
+	for ch := range rs.subs {
+		select {
+		case ch <- ev:
+		default:
+			// Drop for slow subscribers rather than stalling the broker.
+		}
+	}
+}
+
+func cloneRun(r *Run) *Run {
+	cp := *r
+	cp.Order = slices.Clone(r.Order)
+	cp.Jobs = make(map[string]*Job, len(r.Jobs))
+	for k, j := range r.Jobs {
+		cp.Jobs[k] = cloneJob(j)
+	}
+	return &cp
+}
+
+func cloneJob(j *Job) *Job {
+	cp := *j
+	cp.Needs = slices.Clone(j.Needs)
+	cp.Env = maps.Clone(j.Env)
+	return &cp
+}
+
+func randomID(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
