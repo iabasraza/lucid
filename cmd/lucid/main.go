@@ -32,7 +32,7 @@ import (
 	"github.com/iabasraza/lucid/internal/worker"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 func main() {
 	root := newRootCmd()
