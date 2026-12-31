@@ -1,5 +1,5 @@
 // Package api exposes the lucid coordinator REST API, HMAC-SHA256 webhook
-// receiver, worker agent protocol, live SSE log streaming, and metrics.
+// receiver, worker agent protocol, live SSE log streaming, and metrics using Gin.
 package api
 
 import (
@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/iabasraza/lucid/internal/broker"
 	"github.com/iabasraza/lucid/internal/dag"
 )
@@ -24,7 +26,7 @@ const (
 	maxJSONBytes     = 1 << 20 // 1 MiB
 )
 
-// Options configures the coordinator HTTP handler.
+// Options configures the Gin coordinator HTTP handler.
 type Options struct {
 	Broker          *broker.Broker
 	Logger          *slog.Logger
@@ -32,7 +34,7 @@ type Options struct {
 	DefaultPipeline string // path to pipeline YAML triggered by webhooks
 }
 
-// NewHandler returns an http.Handler serving all control, webhook, agent, and
+// NewHandler builds a Gin engine serving all control, webhook, agent, and
 // observability endpoints.
 func NewHandler(opts Options) http.Handler {
 	logger := opts.Logger
@@ -46,29 +48,40 @@ func NewHandler(opts Options) http.Handler {
 		defaultPipeline: opts.DefaultPipeline,
 	}
 
-	mux := http.NewServeMux()
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery(), s.slogMiddleware())
 
 	// Observability
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	r.GET("/healthz", s.handleHealthz)
+	r.GET("/metrics", s.handleMetrics)
 
-	// Control API
-	mux.HandleFunc("POST /runs", s.handleSubmitRun)
-	mux.HandleFunc("GET /runs", s.handleListRuns)
-	mux.HandleFunc("GET /runs/{id}", s.handleGetRun)
-	mux.HandleFunc("POST /runs/{id}/cancel", s.handleCancelRun)
-	mux.HandleFunc("GET /runs/{id}/logs", s.handleStreamLogs)
+	// Control API group
+	runs := r.Group("/runs")
+	{
+		runs.POST("", s.handleSubmitRun)
+		runs.GET("", s.handleListRuns)
+		runs.GET("/:id", s.handleGetRun)
+		runs.POST("/:id/cancel", s.handleCancelRun)
+		runs.GET("/:id/logs", s.handleStreamLogs)
+	}
 
-	// GitHub webhook trigger
-	mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
+	// GitHub webhook trigger group
+	webhooks := r.Group("/webhooks")
+	{
+		webhooks.POST("/github", s.handleGitHubWebhook)
+	}
 
-	// Worker agent protocol
-	mux.HandleFunc("POST /agent/claim", s.handleAgentClaim)
-	mux.HandleFunc("POST /agent/jobs/{id}/heartbeat", s.handleAgentHeartbeat)
-	mux.HandleFunc("POST /agent/jobs/{id}/logs", s.handleAgentLog)
-	mux.HandleFunc("POST /agent/jobs/{id}/complete", s.handleAgentComplete)
+	// Worker agent protocol group
+	agent := r.Group("/agent")
+	{
+		agent.POST("/claim", s.handleAgentClaim)
+		agent.POST("/jobs/:id/heartbeat", s.handleAgentHeartbeat)
+		agent.POST("/jobs/:id/logs", s.handleAgentLog)
+		agent.POST("/jobs/:id/complete", s.handleAgentComplete)
+	}
 
-	return s.recoverMiddleware(s.logMiddleware(mux))
+	return r
 }
 
 type server struct {
@@ -78,109 +91,117 @@ type server struct {
 	defaultPipeline string
 }
 
-func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte("ok\n"))
+func (s *server) slogMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+		s.logger.Debug("http request",
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+			"status", c.Writer.Status(),
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+	}
 }
 
-func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleHealthz(c *gin.Context) {
+	c.String(http.StatusOK, "ok\n")
+}
+
+func (s *server) handleMetrics(c *gin.Context) {
 	st := s.broker.Stats()
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	fmt.Fprintf(w, "lucid_runs_total %d\n", st.RunsTotal)
-	fmt.Fprintf(w, "lucid_runs_active %d\n", st.RunsActive)
-	fmt.Fprintf(w, "lucid_jobs_queued %d\n", st.JobsQueued)
-	fmt.Fprintf(w, "lucid_jobs_leased %d\n", st.JobsLeased)
-	fmt.Fprintf(w, "lucid_jobs_succeeded_total %d\n", st.JobsSucceeded)
-	fmt.Fprintf(w, "lucid_jobs_failed_total %d\n", st.JobsFailed)
-	fmt.Fprintf(w, "lucid_leases_requeued_total %d\n", st.LeasesRequeued)
-	fmt.Fprintf(w, "lucid_workers_seen %d\n", st.WorkersSeen)
-	fmt.Fprintf(w, "lucid_log_events_total %d\n", st.LogEventsTotal)
+	c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	c.Status(http.StatusOK)
+	fmt.Fprintf(c.Writer, "lucid_runs_total %d\n", st.RunsTotal)
+	fmt.Fprintf(c.Writer, "lucid_runs_active %d\n", st.RunsActive)
+	fmt.Fprintf(c.Writer, "lucid_jobs_queued %d\n", st.JobsQueued)
+	fmt.Fprintf(c.Writer, "lucid_jobs_leased %d\n", st.JobsLeased)
+	fmt.Fprintf(c.Writer, "lucid_jobs_succeeded_total %d\n", st.JobsSucceeded)
+	fmt.Fprintf(c.Writer, "lucid_jobs_failed_total %d\n", st.JobsFailed)
+	fmt.Fprintf(c.Writer, "lucid_leases_requeued_total %d\n", st.LeasesRequeued)
+	fmt.Fprintf(c.Writer, "lucid_workers_seen %d\n", st.WorkersSeen)
+	fmt.Fprintf(c.Writer, "lucid_log_events_total %d\n", st.LogEventsTotal)
 }
 
-func (s *server) handleSubmitRun(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPipelineBytes))
+func (s *server) handleSubmitRun(c *gin.Context) {
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxPipelineBytes))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "pipeline body exceeds 1 MiB limit")
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "pipeline body exceeds 1 MiB limit"})
 		return
 	}
 	g, err := dag.Parse(body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	run, err := s.broker.Submit(g)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusCreated, run)
+	c.JSON(http.StatusCreated, run)
 }
 
-func (s *server) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.broker.ListRuns())
+func (s *server) handleListRuns(c *gin.Context) {
+	c.JSON(http.StatusOK, s.broker.ListRuns())
 }
 
-func (s *server) handleGetRun(w http.ResponseWriter, r *http.Request) {
-	run, err := s.broker.GetRun(r.PathValue("id"))
+func (s *server) handleGetRun(c *gin.Context) {
+	run, err := s.broker.GetRun(c.Param("id"))
 	if errors.Is(err, broker.ErrRunNotFound) {
-		writeError(w, http.StatusNotFound, err.Error())
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, run)
+	c.JSON(http.StatusOK, run)
 }
 
-func (s *server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+func (s *server) handleCancelRun(c *gin.Context) {
+	id := c.Param("id")
 	if err := s.broker.CancelRun(id); err != nil {
 		if errors.Is(err, broker.ErrRunNotFound) {
-			writeError(w, http.StatusNotFound, err.Error())
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	run, _ := s.broker.GetRun(id)
-	writeJSON(w, http.StatusOK, run)
+	c.JSON(http.StatusOK, run)
 }
 
-func (s *server) handleStreamLogs(w http.ResponseWriter, r *http.Request) {
-	rc := http.NewResponseController(w)
+func (s *server) handleStreamLogs(c *gin.Context) {
+	rc := http.NewResponseController(c.Writer)
 	_ = rc.SetWriteDeadline(time.Time{})
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-
-	history, ch, unsub, err := s.broker.Subscribe(r.PathValue("id"))
+	history, ch, unsub, err := s.broker.Subscribe(c.Param("id"))
 	if errors.Is(err, broker.ErrRunNotFound) {
-		writeError(w, http.StatusNotFound, err.Error())
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	defer unsub()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Status(http.StatusOK)
 
 	send := func(ev broker.LogEvent) error {
 		data, err := json.Marshal(ev)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: log\ndata: %s\n\n", ev.Seq, data); err != nil {
+		if _, err := fmt.Fprintf(c.Writer, "id: %d\nevent: log\ndata: %s\n\n", ev.Seq, data); err != nil {
 			return err
 		}
-		flusher.Flush()
+		c.Writer.Flush()
 		return nil
 	}
 
@@ -190,9 +211,10 @@ func (s *server) handleStreamLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ctx := c.Request.Context()
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case ev, ok := <-ch:
 			if !ok {
@@ -205,90 +227,86 @@ func (s *server) handleStreamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPipelineBytes))
+func (s *server) handleGitHubWebhook(c *gin.Context) {
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxPipelineBytes))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "webhook payload too large")
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "webhook payload too large"})
 		return
 	}
 
 	if s.webhookSecret != "" {
-		sig := r.Header.Get("X-Hub-Signature-256")
+		sig := c.GetHeader("X-Hub-Signature-256")
 		if !VerifyHMACSHA256(body, s.webhookSecret, sig) {
-			writeError(w, http.StatusUnauthorized, "invalid webhook signature")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid webhook signature"})
 			return
 		}
 	}
 
 	if s.defaultPipeline == "" {
-		writeError(w, http.StatusServiceUnavailable, "no default pipeline configured for webhooks")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "no default pipeline configured for webhooks"})
 		return
 	}
 	g, err := dag.LoadFile(s.defaultPipeline)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	run, err := s.broker.Submit(g)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, run)
+	c.JSON(http.StatusAccepted, run)
 }
 
-func (s *server) handleAgentClaim(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleAgentClaim(c *gin.Context) {
 	var req broker.ClaimRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !bindLimitedJSON(c, &req) {
 		return
 	}
 	job, ok := s.broker.Claim(req.WorkerID)
 	if !ok {
-		w.WriteHeader(http.StatusNoContent)
+		c.Status(http.StatusNoContent)
 		return
 	}
-	writeJSON(w, http.StatusOK, job)
+	c.JSON(http.StatusOK, job)
 }
 
-func (s *server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleAgentHeartbeat(c *gin.Context) {
 	var req broker.HeartbeatRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !bindLimitedJSON(c, &req) {
 		return
 	}
-	resp, err := s.broker.Heartbeat(r.PathValue("id"), req.LeaseID, req.WorkerID)
+	resp, err := s.broker.Heartbeat(c.Param("id"), req.LeaseID, req.WorkerID)
 	if err != nil {
-		writeBrokerError(w, err)
+		writeBrokerError(c, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	c.JSON(http.StatusOK, resp)
 }
 
-func (s *server) handleAgentLog(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleAgentLog(c *gin.Context) {
 	var req broker.AppendLogRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !bindLimitedJSON(c, &req) {
 		return
 	}
-	if err := s.broker.AppendLog(r.PathValue("id"), req.LeaseID, req.Stream, req.Line); err != nil {
-		writeBrokerError(w, err)
+	if err := s.broker.AppendLog(c.Param("id"), req.LeaseID, req.Stream, req.Line); err != nil {
+		writeBrokerError(c, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	c.Status(http.StatusNoContent)
 }
 
-func (s *server) handleAgentComplete(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleAgentComplete(c *gin.Context) {
 	var req broker.CompleteRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !bindLimitedJSON(c, &req) {
 		return
 	}
-	if err := s.broker.Complete(r.PathValue("id"), req.LeaseID, req); err != nil {
-		writeBrokerError(w, err)
+	if err := s.broker.Complete(c.Param("id"), req.LeaseID, req); err != nil {
+		writeBrokerError(c, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 // VerifyHMACSHA256 checks a GitHub-style "sha256=<hex>" signature in constant time.
@@ -307,56 +325,22 @@ func VerifyHMACSHA256(payload []byte, secret, signatureHeader string) bool {
 	return hmac.Equal(got, expected)
 }
 
-func (s *server) recoverMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				s.logger.Error("api panic recovered", "path", r.URL.Path, "panic", rec)
-				writeError(w, http.StatusInternalServerError, "internal server error")
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (s *server) logMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		next.ServeHTTP(w, r)
-		s.logger.Debug("http request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"duration_ms", time.Since(start).Milliseconds(),
-		)
-	})
-}
-
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBytes)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("invalid json: %w", err)
+func bindLimitedJSON(c *gin.Context, dst any) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxJSONBytes)
+	if err := c.ShouldBindJSON(dst); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json: " + err.Error()})
+		return false
 	}
-	return nil
+	return true
 }
 
-func writeBrokerError(w http.ResponseWriter, err error) {
+func writeBrokerError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, broker.ErrJobNotFound), errors.Is(err, broker.ErrRunNotFound):
-		writeError(w, http.StatusNotFound, err.Error())
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, broker.ErrLeaseMismatch):
-		writeError(w, http.StatusConflict, err.Error())
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	default:
-		writeError(w, http.StatusBadRequest, err.Error())
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	}
-}
-
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
 }

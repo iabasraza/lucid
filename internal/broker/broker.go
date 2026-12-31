@@ -36,6 +36,7 @@ const (
 type Options struct {
 	LeaseTTL    time.Duration
 	MaxAttempts int
+	Store       Persistence
 }
 
 type runState struct {
@@ -55,6 +56,7 @@ type Broker struct {
 	mu          sync.Mutex
 	leaseTTL    time.Duration
 	maxAttempts int
+	store       Persistence
 
 	runs    map[string]*runState
 	runList []string            // newest last
@@ -85,10 +87,68 @@ func New(opts Options) *Broker {
 	return &Broker{
 		leaseTTL:    opts.LeaseTTL,
 		maxAttempts: opts.MaxAttempts,
+		store:       opts.Store,
 		runs:        make(map[string]*runState),
 		jobs:        make(map[string]*jobRef),
 		workers:     make(map[string]time.Time),
 	}
+}
+
+// Recover loads persisted runs, jobs, and logs from Store on startup so an
+// interrupted coordinator resumes without losing queued or leased work.
+func (b *Broker) Recover(ctx context.Context) (int, error) {
+	if b.store == nil {
+		return 0, nil
+	}
+	loaded, err := b.store.LoadRuns(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for _, pr := range loaded {
+		run := pr.Run
+		rs := &runState{
+			run:             run,
+			dependents:      pr.Dependents,
+			remainingDeps:   make(map[string]int, len(run.Jobs)),
+			upstreamFailed:  make(map[string]bool, len(run.Jobs)),
+			cancelRequested: run.Status == RunCancelled,
+			logs:            pr.Logs,
+			subs:            make(map[chan LogEvent]struct{}),
+		}
+		if len(pr.Logs) > 0 {
+			rs.nextSeq = pr.Logs[len(pr.Logs)-1].Seq
+		}
+		// Reconstruct remainingDeps and upstreamFailed from persisted job states.
+		for _, stepID := range run.Order {
+			job := run.Jobs[stepID]
+			if job == nil {
+				continue
+			}
+			b.jobs[job.ID] = &jobRef{rs: rs, job: job}
+			for _, dep := range job.Needs {
+				depJob := run.Jobs[dep]
+				if depJob == nil {
+					continue
+				}
+				if !depJob.Status.isTerminal() {
+					rs.remainingDeps[stepID]++
+				} else if depJob.Status != JobSucceeded {
+					rs.upstreamFailed[stepID] = true
+				}
+			}
+			if job.Status == JobQueued {
+				b.queue = append(b.queue, job.ID)
+			}
+		}
+		b.runs[run.ID] = rs
+		b.runList = append(b.runList, run.ID)
+		b.runsTotal++
+	}
+	return len(loaded), nil
 }
 
 // Submit registers a validated DAG as a new Run and enqueues its root jobs.
@@ -154,6 +214,14 @@ func (b *Broker) Submit(g *dag.Graph) (*Run, error) {
 	b.runs[runID] = rs
 	b.runList = append(b.runList, runID)
 	b.runsTotal++
+	if b.store != nil {
+		if err := b.store.SaveRun(context.Background(), run, rs.dependents); err != nil {
+			delete(b.runs, runID)
+			b.runList = b.runList[:len(b.runList)-1]
+			b.runsTotal--
+			return nil, fmt.Errorf("persist run: %w", err)
+		}
+	}
 	b.emitLocked(rs, "", "", "system", fmt.Sprintf("submitted pipeline %q (%d jobs)", run.PipelineName, len(run.Jobs)))
 	return cloneRun(run), nil
 }
@@ -187,7 +255,9 @@ func (b *Broker) Claim(workerID string) (*Job, bool) {
 		}
 		if ref.rs.run.Status == RunPending {
 			ref.rs.run.Status = RunRunning
+			b.persistRunStatusLocked(ref.rs.run)
 		}
+		b.persistJobLocked(ref.job)
 
 		b.emitLocked(ref.rs, ref.job.ID, ref.job.StepID, "system",
 			fmt.Sprintf("leased to worker %s (attempt %d/%d)", workerID, ref.job.Attempt, ref.job.MaxAttempts))
@@ -214,6 +284,7 @@ func (b *Broker) Heartbeat(jobID, leaseID, workerID string) (HeartbeatResponse, 
 	if workerID != "" {
 		b.workers[workerID] = now
 	}
+	b.persistJobLocked(ref.job)
 	return HeartbeatResponse{OK: true, Cancelled: ref.rs.cancelRequested}, nil
 }
 
@@ -259,6 +330,7 @@ func (b *Broker) Complete(jobID, leaseID string, req CompleteRequest) error {
 	ref.job.FinishedAt = now
 	ref.job.LeaseID = ""
 	ref.job.LeaseUntil = time.Time{}
+	b.persistJobLocked(ref.job)
 
 	if req.Status == JobSucceeded {
 		b.jobsSucceeded++
@@ -296,6 +368,7 @@ func (b *Broker) CancelRun(runID string) error {
 			job.Status = JobCancelled
 			job.FinishedAt = now
 			job.Error = "run cancelled"
+			b.persistJobLocked(job)
 			b.emitLocked(rs, job.ID, job.StepID, "system", "cancelled before start")
 		}
 	}
@@ -324,6 +397,7 @@ func (b *Broker) ReapExpiredLeases(now time.Time) int {
 			job.Status = JobCancelled
 			job.FinishedAt = now
 			job.Error = "run cancelled (lease expired)"
+			b.persistJobLocked(job)
 			b.emitLocked(ref.rs, job.ID, job.StepID, "system", "cancelled after lease expiry")
 			b.advanceLocked(ref.rs, job.StepID, false, now)
 			continue
@@ -334,6 +408,7 @@ func (b *Broker) ReapExpiredLeases(now time.Time) int {
 			job.WorkerID = ""
 			b.queue = append(b.queue, job.ID)
 			b.leasesRequeued++
+			b.persistJobLocked(job)
 			b.emitLocked(ref.rs, job.ID, job.StepID, "system",
 				fmt.Sprintf("lease expired for worker %s; re-queued (attempt %d/%d)", prevWorker, job.Attempt, job.MaxAttempts))
 		} else {
@@ -341,6 +416,7 @@ func (b *Broker) ReapExpiredLeases(now time.Time) int {
 			job.FinishedAt = now
 			job.Error = fmt.Sprintf("worker %s lease expired after %d attempts", prevWorker, job.Attempt)
 			b.jobsFailed++
+			b.persistJobLocked(job)
 			b.emitLocked(ref.rs, job.ID, job.StepID, "system", job.Error)
 			b.advanceLocked(ref.rs, job.StepID, false, now)
 		}
@@ -453,6 +529,7 @@ func (b *Broker) advanceLocked(rs *runState, finishedStepID string, succeeded bo
 		j.Status = JobSkipped
 		j.FinishedAt = now
 		j.Error = reason
+		b.persistJobLocked(j)
 		b.emitLocked(rs, j.ID, j.StepID, "system", "SKIPPED ("+reason+")")
 		for _, child := range rs.dependents[stepID] {
 			rs.upstreamFailed[child] = true
@@ -481,6 +558,7 @@ func (b *Broker) advanceLocked(rs *runState, finishedStepID string, succeeded bo
 			skip(child, "upstream step failed")
 		} else {
 			childJob.Status = JobQueued
+			b.persistJobLocked(childJob)
 			b.queue = append(b.queue, childJob.ID)
 		}
 	}
@@ -513,7 +591,20 @@ func (b *Broker) maybeFinishRunLocked(rs *runState, now time.Time) {
 	default:
 		rs.run.Status = RunSucceeded
 	}
+	b.persistRunStatusLocked(rs.run)
 	b.emitLocked(rs, "", "", "system", fmt.Sprintf("run finished with status=%s", rs.run.Status))
+}
+
+func (b *Broker) persistJobLocked(j *Job) {
+	if b.store != nil {
+		_ = b.store.SaveJob(context.Background(), j)
+	}
+}
+
+func (b *Broker) persistRunStatusLocked(r *Run) {
+	if b.store != nil {
+		_ = b.store.UpdateRunStatus(context.Background(), r.ID, r.Status, r.FinishedAt)
+	}
 }
 
 func (b *Broker) emitLocked(rs *runState, jobID, stepID, stream, line string) {
@@ -529,6 +620,9 @@ func (b *Broker) emitLocked(rs *runState, jobID, stepID, stream, line string) {
 	}
 	rs.logs = append(rs.logs, ev)
 	b.logEventsTotal++
+	if b.store != nil {
+		_ = b.store.AppendLog(context.Background(), ev)
+	}
 
 	for ch := range rs.subs {
 		select {

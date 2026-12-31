@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -163,5 +164,86 @@ func TestBrokerCancelAndSubscribe(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected live log event on subscriber channel")
+	}
+}
+
+type fakePersistence struct {
+	runs map[string]PersistedRun
+}
+
+func (f *fakePersistence) SaveRun(_ context.Context, run *Run, dependents map[string][]string) error {
+	if f.runs == nil {
+		f.runs = make(map[string]PersistedRun)
+	}
+	f.runs[run.ID] = PersistedRun{Run: cloneRun(run), Dependents: dependents}
+	return nil
+}
+func (f *fakePersistence) UpdateRunStatus(_ context.Context, runID string, status RunStatus, finishedAt time.Time) error {
+	pr := f.runs[runID]
+	pr.Run.Status = status
+	pr.Run.FinishedAt = finishedAt
+	f.runs[runID] = pr
+	return nil
+}
+func (f *fakePersistence) SaveJob(_ context.Context, job *Job) error {
+	pr := f.runs[job.RunID]
+	pr.Run.Jobs[job.StepID] = cloneJob(job)
+	f.runs[job.RunID] = pr
+	return nil
+}
+func (f *fakePersistence) AppendLog(_ context.Context, ev LogEvent) error {
+	pr := f.runs[ev.RunID]
+	pr.Logs = append(pr.Logs, ev)
+	f.runs[ev.RunID] = pr
+	return nil
+}
+func (f *fakePersistence) LoadRuns(_ context.Context) ([]PersistedRun, error) {
+	out := make([]PersistedRun, 0, len(f.runs))
+	for _, pr := range f.runs {
+		out = append(out, PersistedRun{Run: cloneRun(pr.Run), Dependents: pr.Dependents, Logs: pr.Logs})
+	}
+	return out, nil
+}
+
+func TestBrokerRecoverAfterRestart(t *testing.T) {
+	fp := &fakePersistence{}
+	p := &dag.Pipeline{
+		Name: "durable",
+		Steps: []dag.Step{
+			{ID: "first", Run: "echo 1"},
+			{ID: "second", Needs: []string{"first"}, Run: "echo 2"},
+		},
+	}
+	g, _ := dag.Build(p)
+
+	b1 := New(Options{Store: fp, LeaseTTL: time.Second, MaxAttempts: 2})
+	run, err := b1.Submit(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate coordinator restart with a brand new Broker pointing to the same Store.
+	b2 := New(Options{Store: fp, LeaseTTL: time.Second, MaxAttempts: 2})
+	n, err := b2.Recover(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("Recover got (%d, %v), want (1, nil)", n, err)
+	}
+
+	j1, ok := b2.Claim("w1")
+	if !ok || j1.StepID != "first" {
+		t.Fatalf("expected recovered job 'first', got %+v (%v)", j1, ok)
+	}
+	if err := b2.Complete(j1.ID, j1.LeaseID, CompleteRequest{LeaseID: j1.LeaseID, Status: JobSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	j2, ok := b2.Claim("w1")
+	if !ok || j2.StepID != "second" {
+		t.Fatalf("expected 'second' unlocked after recovery, got %+v (%v)", j2, ok)
+	}
+	_ = b2.Complete(j2.ID, j2.LeaseID, CompleteRequest{LeaseID: j2.LeaseID, Status: JobSucceeded})
+
+	got, _ := b2.GetRun(run.ID)
+	if got.Status != RunSucceeded {
+		t.Fatalf("expected RunSucceeded after recovery, got %s", got.Status)
 	}
 }
