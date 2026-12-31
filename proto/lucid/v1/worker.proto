@@ -1,0 +1,115 @@
+syntax = "proto3";
+
+package lucid.v1;
+
+option go_package = "github.com/iabasraza/lucid/internal/proto/lucidv1;lucidv1";
+
+// WorkerService replaces HTTP polling with persistent bidirectional streaming
+// for instant job dispatch, live log chunks, heartbeats, cancellation, and
+// remote artifact transfers.
+service WorkerService {
+  rpc Connect(stream WorkerMessage) returns (stream CoordinatorMessage);
+  rpc UploadArtifact(stream ArtifactChunk) returns (UploadArtifactResponse);
+  rpc DownloadArtifact(DownloadArtifactRequest) returns (stream ArtifactChunk);
+}
+
+message WorkerMessage {
+  oneof payload {
+    WorkerHello hello = 1;
+    WorkerReady ready = 2;
+    Heartbeat heartbeat = 3;
+    LogChunk log_chunk = 4;
+    JobComplete complete = 5;
+  }
+}
+
+message WorkerHello {
+  string worker_id = 1;
+}
+
+message WorkerReady {}
+
+message Heartbeat {
+  string job_id = 1;
+  string lease_id = 2;
+  string worker_id = 3;
+}
+
+message LogChunk {
+  string job_id = 1;
+  string lease_id = 2;
+  string stream = 3; // stdout or stderr
+  repeated string lines = 4;
+}
+
+message JobComplete {
+  string job_id = 1;
+  string lease_id = 2;
+  string status = 3; // succeeded, failed, timed_out, cancelled
+  int32 exit_code = 4;
+  string error = 5;
+}
+
+message CoordinatorMessage {
+  oneof payload {
+    JobAssignment assign = 1;
+    CancelJob cancel = 2;
+    HeartbeatAck heartbeat_ack = 3;
+  }
+}
+
+message JobAssignment {
+  string job_id = 1;
+  string run_id = 2;
+  string step_id = 3;
+  string command = 4;
+  string dir = 5;
+  map<string, string> env = 6;
+  int64 timeout_ns = 7;
+  repeated string needs = 8;
+  string image = 9;
+  string cpus = 10;
+  string memory = 11;
+  repeated string inputs = 12;
+  repeated string outputs = 13;
+  int32 attempt = 14;
+  int32 max_attempts = 15;
+  string lease_id = 16;
+  int64 lease_until_unix_nano = 17;
+}
+
+message CancelJob {
+  string job_id = 1;
+  string lease_id = 2;
+  string reason = 3;
+}
+
+message HeartbeatAck {
+  string job_id = 1;
+  bool ok = 2;
+  bool cancelled = 3;
+}
+
+message ArtifactMeta {
+  string run_id = 1;
+  string job_id = 2;
+  string step_id = 3;
+  string lease_id = 4;
+  string sha256 = 5;
+  int64 total_size = 6;
+}
+
+message ArtifactChunk {
+  ArtifactMeta meta = 1; // populated on the first chunk
+  bytes data = 2;
+}
+
+message UploadArtifactResponse {
+  string sha256 = 1;
+  int64 size = 2;
+}
+
+message DownloadArtifactRequest {
+  string run_id = 1;
+  string step_id = 2;
+}

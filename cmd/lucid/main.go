@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -19,16 +20,18 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/iabasraza/lucid/internal/api"
+	"github.com/iabasraza/lucid/internal/artifacts"
 	"github.com/iabasraza/lucid/internal/broker"
 	"github.com/iabasraza/lucid/internal/cache"
 	"github.com/iabasraza/lucid/internal/dag"
+	"github.com/iabasraza/lucid/internal/grpcserver"
 	"github.com/iabasraza/lucid/internal/runner"
 	"github.com/iabasraza/lucid/internal/store"
 	"github.com/iabasraza/lucid/internal/web"
 	"github.com/iabasraza/lucid/internal/worker"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 func main() {
 	root := newRootCmd()
@@ -76,6 +79,20 @@ func newPlanCmd() *cobra.Command {
 					deps = strings.Join(step.Needs, ", ")
 				}
 				var extras []string
+				if step.Image != "" {
+					img := "image: " + step.Image
+					var limits []string
+					if step.CPUs != "" {
+						limits = append(limits, "cpus="+step.CPUs)
+					}
+					if step.Memory != "" {
+						limits = append(limits, "mem="+step.Memory)
+					}
+					if len(limits) > 0 {
+						img += " (" + strings.Join(limits, ", ") + ")"
+					}
+					extras = append(extras, img)
+				}
 				if step.ParsedTimeout > 0 {
 					extras = append(extras, "timeout: "+step.ParsedTimeout.String())
 				}
@@ -224,7 +241,9 @@ func newCacheCmd() *cobra.Command {
 func newServerCmd() *cobra.Command {
 	var (
 		addr          string
+		grpcAddr      string
 		debugAddr     string
+		artifactsDir  string
 		dsn           string
 		pipeline      string
 		webhookSecret string
@@ -233,11 +252,16 @@ func newServerCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "server",
-		Short: "Run the Gin coordinator API, webhooks, and optional PostgreSQL store",
+		Short: "Run the Gin coordinator API, gRPC worker server, webhooks, and optional PostgreSQL store",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+
+			artStore, err := artifacts.Open(artifactsDir)
+			if err != nil {
+				return fmt.Errorf("open artifact store: %w", err)
+			}
 
 			var persist broker.Persistence
 			if dsn != "" {
@@ -268,6 +292,25 @@ func newServerCmd() *cobra.Command {
 			go func() {
 				defer wg.Done()
 				b.RunLeaseReaper(ctx, time.Second)
+			}()
+
+			grpcLis, err := net.Listen("tcp", grpcAddr)
+			if err != nil {
+				return fmt.Errorf("listen grpc %s: %w", grpcAddr, err)
+			}
+			grpcSrv := grpcserver.NewGRPCServer(grpcserver.Options{
+				Broker:    b,
+				Artifacts: artStore,
+				Logger:    logger,
+			})
+			grpcErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				logger.Info("lucid gRPC worker service listening", "addr", grpcAddr, "artifacts_dir", artifactsDir)
+				if err := grpcSrv.Serve(grpcLis); err != nil {
+					grpcErrCh <- err
+				}
 			}()
 
 			srv := &http.Server{
@@ -302,27 +345,47 @@ func newServerCmd() *cobra.Command {
 				sdCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				_ = srv.Shutdown(sdCtx)
+
+				stopped := make(chan struct{})
+				go func() {
+					grpcSrv.GracefulStop()
+					close(stopped)
+				}()
+				select {
+				case <-stopped:
+				case <-time.After(3 * time.Second):
+					grpcSrv.Stop()
+				}
 			}()
 
 			logger.Info("lucid Gin coordinator listening",
 				"addr", addr,
+				"grpc_addr", grpcAddr,
 				"postgres", dsn != "",
 				"lease_ttl", leaseTTL,
 				"max_attempts", maxAttempts,
 			)
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				grpcSrv.Stop()
 				return err
 			}
 
 			stop()
 			wg.Wait()
+			select {
+			case err := <-grpcErrCh:
+				return err
+			default:
+			}
 			logger.Info("lucid coordinator shut down cleanly")
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8090", "HTTP listen address")
+	cmd.Flags().StringVar(&grpcAddr, "grpc-addr", "127.0.0.1:9090", "gRPC WorkerService listen address")
 	cmd.Flags().StringVar(&debugAddr, "debug-addr", "127.0.0.1:6061", "pprof listen address (empty to disable)")
+	cmd.Flags().StringVar(&artifactsDir, "artifacts-dir", filepath.Join(".lucid", "artifacts"), "directory for remote step artifact blobs")
 	cmd.Flags().StringVar(&dsn, "dsn", os.Getenv("DATABASE_URL"), "PostgreSQL DSN (empty = in-memory)")
 	cmd.Flags().StringVar(&pipeline, "pipeline", "lucid.yaml", "default pipeline YAML triggered by webhooks")
 	cmd.Flags().StringVar(&webhookSecret, "webhook-secret", os.Getenv("LUCID_WEBHOOK_SECRET"), "HMAC-SHA256 secret for /webhooks/github")
@@ -333,15 +396,14 @@ func newServerCmd() *cobra.Command {
 
 func newAgentCmd() *cobra.Command {
 	var (
-		serverURL string
+		grpcAddr  string
 		workerID  string
 		dir       string
-		poll      time.Duration
 		heartbeat time.Duration
 	)
 	cmd := &cobra.Command{
 		Use:   "agent",
-		Short: "Run a worker agent that claims leased jobs and streams logs",
+		Short: "Run a gRPC streaming worker agent with container and artifact support",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			absDir, err := filepath.Abs(dir)
 			if err != nil {
@@ -352,20 +414,18 @@ func newAgentCmd() *cobra.Command {
 			defer stop()
 
 			agent := worker.New(worker.Options{
-				ServerURL:         serverURL,
+				GRPCAddr:          grpcAddr,
 				WorkerID:          workerID,
 				WorkDir:           absDir,
-				PollInterval:      poll,
 				HeartbeatInterval: heartbeat,
 				Logger:            logger,
 			})
 			return agent.Run(ctx)
 		},
 	}
-	cmd.Flags().StringVar(&serverURL, "server", "http://127.0.0.1:8090", "coordinator HTTP base URL")
+	cmd.Flags().StringVar(&grpcAddr, "grpc", "127.0.0.1:9090", "coordinator gRPC WorkerService address")
 	cmd.Flags().StringVar(&workerID, "id", "", "worker identifier (default: hostname-pid)")
 	cmd.Flags().StringVar(&dir, "dir", ".", "working directory for executing jobs")
-	cmd.Flags().DurationVar(&poll, "poll", 250*time.Millisecond, "poll interval when queue is empty")
 	cmd.Flags().DurationVar(&heartbeat, "heartbeat", 3*time.Second, "lease heartbeat interval")
 	return cmd
 }

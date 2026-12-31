@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/iabasraza/lucid/internal/broker"
+	"github.com/iabasraza/lucid/internal/grpcserver"
 	"github.com/iabasraza/lucid/internal/worker"
 )
 
@@ -34,13 +36,21 @@ func TestDistributedEndToEndRunAndSSELogs(t *testing.T) {
 	srv := httptest.NewServer(NewHandler(Options{Broker: b, Logger: logger}))
 	defer srv.Close()
 
-	// Start a real worker agent polling the coordinator over HTTP.
+	// Start gRPC WorkerService alongside the Gin HTTP API.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := grpcserver.NewGRPCServer(grpcserver.Options{Broker: b, Logger: logger})
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	// Start a real worker agent connected over bidirectional gRPC streaming.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	agent := worker.New(worker.Options{
-		ServerURL:         srv.URL,
+		GRPCAddr:          lis.Addr().String(),
 		WorkerID:          "test-agent-1",
-		PollInterval:      20 * time.Millisecond,
 		HeartbeatInterval: 100 * time.Millisecond,
 		Logger:            logger,
 	})

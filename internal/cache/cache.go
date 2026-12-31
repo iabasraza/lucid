@@ -75,6 +75,9 @@ func ComputeKey(workDir string, p *dag.Pipeline, step dag.Step, upstreamKeys map
 	writeField("id", step.ID)
 	writeField("run", step.Run)
 	writeField("dir", step.Dir)
+	writeField("image", step.Image)
+	writeField("cpus", step.CPUs)
+	writeField("memory", step.Memory)
 
 	// Hash sorted pipeline + step env pairs (step overrides pipeline).
 	mergedEnv := make(map[string]string, len(p.Env)+len(step.Env))

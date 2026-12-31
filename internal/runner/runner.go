@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/iabasraza/lucid/internal/cache"
+	"github.com/iabasraza/lucid/internal/container"
 	"github.com/iabasraza/lucid/internal/dag"
 )
 
@@ -267,30 +268,51 @@ func (r *Runner) execStep(parent context.Context, p *dag.Pipeline, step dag.Step
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(stepCtx, "sh", "-c", step.Run)
-	// Put the shell and any child processes it spawns into their own process group
-	// so cancellation kills the entire tree instead of leaving orphan processes.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 2 * time.Second
-
-	if dir := resolveDir(workDir, step.Dir); dir != "" {
-		cmd.Dir = dir
-	}
-
-	cmd.Env = mergeEnv(os.Environ(), p.Env, step.Env)
-
 	stdoutW := newPrefixedWriter(log, outPrefix)
 	stderrW := newPrefixedWriter(log, errPrefix)
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
 
-	err := cmd.Run()
+	var err error
+	if step.Image != "" {
+		log.writeLine(outPrefix, fmt.Appendf(nil, "IMAGE %s", step.Image))
+		stepEnv := make(map[string]string, len(p.Env)+len(step.Env))
+		for k, v := range p.Env {
+			stepEnv[k] = v
+		}
+		for k, v := range step.Env {
+			stepEnv[k] = v
+		}
+		err = container.Run(stepCtx, container.Spec{
+			Name:    step.ID + "-" + fmt.Sprintf("%d", time.Now().UnixNano()),
+			Image:   step.Image,
+			Command: step.Run,
+			WorkDir: workDir,
+			SubDir:  step.Dir,
+			Env:     stepEnv,
+			CPUs:    step.CPUs,
+			Memory:  step.Memory,
+		}, stdoutW, stderrW)
+	} else {
+		cmd := exec.CommandContext(stepCtx, "sh", "-c", step.Run)
+		// Put the shell and any child processes it spawns into their own process group
+		// so cancellation kills the entire tree instead of leaving orphan processes.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		cmd.WaitDelay = 2 * time.Second
+
+		if dir := resolveDir(workDir, step.Dir); dir != "" {
+			cmd.Dir = dir
+		}
+
+		cmd.Env = mergeEnv(os.Environ(), p.Env, step.Env)
+		cmd.Stdout = stdoutW
+		cmd.Stderr = stderrW
+		err = cmd.Run()
+	}
 	stdoutW.Flush()
 	stderrW.Flush()
 

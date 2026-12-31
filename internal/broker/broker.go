@@ -45,6 +45,7 @@ type runState struct {
 	remainingDeps   map[string]int      // stepID -> unfinished parent count
 	upstreamFailed  map[string]bool
 	cancelRequested bool
+	cancelCh        chan struct{}
 	logs            []LogEvent
 	nextSeq         int64
 	subs            map[chan LogEvent]struct{}
@@ -62,6 +63,7 @@ type Broker struct {
 	runList []string            // newest last
 	jobs    map[string]*jobRef  // jobID -> owning run + job
 	queue   []string            // FIFO slice of queued jobIDs
+	workCh  chan struct{}       // broadcast wakeup channel closed whenever work is enqueued
 	workers map[string]time.Time
 
 	runsTotal      uint64
@@ -90,6 +92,7 @@ func New(opts Options) *Broker {
 		store:       opts.Store,
 		runs:        make(map[string]*runState),
 		jobs:        make(map[string]*jobRef),
+		workCh:      make(chan struct{}),
 		workers:     make(map[string]time.Time),
 	}
 }
@@ -116,8 +119,12 @@ func (b *Broker) Recover(ctx context.Context) (int, error) {
 			remainingDeps:   make(map[string]int, len(run.Jobs)),
 			upstreamFailed:  make(map[string]bool, len(run.Jobs)),
 			cancelRequested: run.Status == RunCancelled,
+			cancelCh:        make(chan struct{}),
 			logs:            pr.Logs,
 			subs:            make(map[chan LogEvent]struct{}),
+		}
+		if rs.cancelRequested {
+			close(rs.cancelCh)
 		}
 		if len(pr.Logs) > 0 {
 			rs.nextSeq = pr.Logs[len(pr.Logs)-1].Seq
@@ -148,6 +155,9 @@ func (b *Broker) Recover(ctx context.Context) (int, error) {
 		b.runList = append(b.runList, run.ID)
 		b.runsTotal++
 	}
+	if len(b.queue) > 0 {
+		b.notifyWorkLocked()
+	}
 	return len(loaded), nil
 }
 
@@ -175,6 +185,7 @@ func (b *Broker) Submit(g *dag.Graph) (*Run, error) {
 		dependents:     make(map[string][]string, len(g.Dependents)),
 		remainingDeps:  make(map[string]int, len(g.InDegree)),
 		upstreamFailed: make(map[string]bool, len(g.Steps)),
+		cancelCh:       make(chan struct{}),
 		subs:           make(map[chan LogEvent]struct{}),
 	}
 	for k, v := range g.Dependents {
@@ -196,6 +207,11 @@ func (b *Broker) Submit(g *dag.Graph) (*Run, error) {
 			StepID:      step.ID,
 			Command:     step.Run,
 			Dir:         step.Dir,
+			Image:       step.Image,
+			CPUs:        step.CPUs,
+			Memory:      step.Memory,
+			Inputs:      slices.Clone(step.Inputs),
+			Outputs:     slices.Clone(step.Outputs),
 			Env:         env,
 			Timeout:     step.ParsedTimeout,
 			Needs:       slices.Clone(step.Needs),
@@ -223,6 +239,9 @@ func (b *Broker) Submit(g *dag.Graph) (*Run, error) {
 		}
 	}
 	b.emitLocked(rs, "", "", "system", fmt.Sprintf("submitted pipeline %q (%d jobs)", run.PipelineName, len(run.Jobs)))
+	if len(b.queue) > 0 {
+		b.notifyWorkLocked()
+	}
 	return cloneRun(run), nil
 }
 
@@ -359,7 +378,10 @@ func (b *Broker) CancelRun(runID string) error {
 	}
 
 	now := time.Now().UTC()
-	rs.cancelRequested = true
+	if !rs.cancelRequested {
+		rs.cancelRequested = true
+		close(rs.cancelCh)
+	}
 	b.emitLocked(rs, "", "", "system", "cancellation requested")
 
 	for _, stepID := range rs.run.Order {
@@ -409,6 +431,7 @@ func (b *Broker) ReapExpiredLeases(now time.Time) int {
 			b.queue = append(b.queue, job.ID)
 			b.leasesRequeued++
 			b.persistJobLocked(job)
+			b.notifyWorkLocked()
 			b.emitLocked(ref.rs, job.ID, job.StepID, "system",
 				fmt.Sprintf("lease expired for worker %s; re-queued (attempt %d/%d)", prevWorker, job.Attempt, job.MaxAttempts))
 		} else {
@@ -519,6 +542,30 @@ func (b *Broker) Stats() Stats {
 	return st
 }
 
+// WorkNotify returns a channel that is closed the next time a job is enqueued.
+// Callers must fetch WorkNotify() before calling Claim to avoid missed wakeups.
+func (b *Broker) WorkNotify() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.workCh
+}
+
+// CancelSignal returns a channel closed when the run owning jobID is cancelled.
+func (b *Broker) CancelSignal(jobID string) (<-chan struct{}, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ref, ok := b.jobs[jobID]
+	if !ok {
+		return nil, false
+	}
+	return ref.rs.cancelCh, true
+}
+
+func (b *Broker) notifyWorkLocked() {
+	close(b.workCh)
+	b.workCh = make(chan struct{})
+}
+
 func (b *Broker) advanceLocked(rs *runState, finishedStepID string, succeeded bool, now time.Time) {
 	var skip func(stepID string, reason string)
 	skip = func(stepID string, reason string) {
@@ -560,6 +607,7 @@ func (b *Broker) advanceLocked(rs *runState, finishedStepID string, succeeded bo
 			childJob.Status = JobQueued
 			b.persistJobLocked(childJob)
 			b.queue = append(b.queue, childJob.ID)
+			b.notifyWorkLocked()
 		}
 	}
 
@@ -646,6 +694,8 @@ func cloneRun(r *Run) *Run {
 func cloneJob(j *Job) *Job {
 	cp := *j
 	cp.Needs = slices.Clone(j.Needs)
+	cp.Inputs = slices.Clone(j.Inputs)
+	cp.Outputs = slices.Clone(j.Outputs)
 	cp.Env = maps.Clone(j.Env)
 	return &cp
 }

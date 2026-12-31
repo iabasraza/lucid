@@ -45,6 +45,11 @@ type Job struct {
 	StepID      string            `json:"step_id"`
 	Command     string            `json:"command"`
 	Dir         string            `json:"dir,omitempty"`
+	Image       string            `json:"image,omitempty"`
+	CPUs        string            `json:"cpus,omitempty"`
+	Memory      string            `json:"memory,omitempty"`
+	Inputs      []string          `json:"inputs,omitempty"`
+	Outputs     []string          `json:"outputs,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Timeout     time.Duration     `json:"timeout,omitempty"`
 	Needs       []string          `json:"needs,omitempty"`

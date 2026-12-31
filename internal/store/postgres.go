@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -53,14 +54,27 @@ func (s *PostgresStore) Close() error {
 	return s.db.Close()
 }
 
-// Migrate executes the embedded SQL schema migration.
+// Migrate executes all embedded SQL schema migrations in lexicographical order.
 func (s *PostgresStore) Migrate(ctx context.Context) error {
-	sqlBytes, err := migrationsFS.ReadFile("migrations/001_init.sql")
+	entries, err := migrationsFS.ReadDir("migrations")
 	if err != nil {
-		return fmt.Errorf("read migration: %w", err)
+		return fmt.Errorf("read migrations dir: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, string(sqlBytes)); err != nil {
-		return fmt.Errorf("apply migration: %w", err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		sqlBytes, err := migrationsFS.ReadFile("migrations/" + name)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", name, err)
+		}
+		if _, err := s.db.ExecContext(ctx, string(sqlBytes)); err != nil {
+			return fmt.Errorf("apply migration %s: %w", name, err)
+		}
 	}
 	return nil
 }
@@ -188,9 +202,9 @@ func (s *PostgresStore) LoadRuns(ctx context.Context) ([]broker.PersistedRun, er
 
 func (s *PostgresStore) loadJobs(ctx context.Context, runID string, dst map[string]*broker.Job) error {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, run_id, step_id, command, dir, env, timeout_ns, needs,
-		       attempt, max_attempts, status, worker_id, lease_id, lease_until,
-		       exit_code, error, started_at, finished_at
+		SELECT id, run_id, step_id, command, dir, image, cpus, memory, inputs, outputs,
+		       env, timeout_ns, needs, attempt, max_attempts, status, worker_id, lease_id,
+		       lease_until, exit_code, error, started_at, finished_at
 		FROM jobs
 		WHERE run_id = $1
 	`, runID)
@@ -201,21 +215,26 @@ func (s *PostgresStore) loadJobs(ctx context.Context, runID string, dst map[stri
 
 	for rows.Next() {
 		var (
-			j                        broker.Job
-			envJSON, needsJSON       []byte
-			timeoutNS                int64
-			status                   string
-			leaseUntil, startT, finT sql.NullTime
+			j                                   broker.Job
+			inputsJSON, outputsJSON             []byte
+			envJSON, needsJSON                  []byte
+			timeoutNS                           int64
+			status                              string
+			leaseUntil, startT, finT            sql.NullTime
 		)
 		if err := rows.Scan(
-			&j.ID, &j.RunID, &j.StepID, &j.Command, &j.Dir, &envJSON, &timeoutNS, &needsJSON,
-			&j.Attempt, &j.MaxAttempts, &status, &j.WorkerID, &j.LeaseID, &leaseUntil,
+			&j.ID, &j.RunID, &j.StepID, &j.Command, &j.Dir,
+			&j.Image, &j.CPUs, &j.Memory, &inputsJSON, &outputsJSON,
+			&envJSON, &timeoutNS, &needsJSON, &j.Attempt, &j.MaxAttempts,
+			&status, &j.WorkerID, &j.LeaseID, &leaseUntil,
 			&j.ExitCode, &j.Error, &startT, &finT,
 		); err != nil {
 			return err
 		}
 		j.Timeout = time.Duration(timeoutNS)
 		j.Status = broker.JobStatus(status)
+		_ = json.Unmarshal(inputsJSON, &j.Inputs)
+		_ = json.Unmarshal(outputsJSON, &j.Outputs)
 		_ = json.Unmarshal(envJSON, &j.Env)
 		_ = json.Unmarshal(needsJSON, &j.Needs)
 		if leaseUntil.Valid {
@@ -262,6 +281,14 @@ type execer interface {
 }
 
 func upsertJob(ctx context.Context, db execer, j *broker.Job) error {
+	inputsJSON, err := json.Marshal(j.Inputs)
+	if err != nil {
+		return err
+	}
+	outputsJSON, err := json.Marshal(j.Outputs)
+	if err != nil {
+		return err
+	}
 	envJSON, err := json.Marshal(j.Env)
 	if err != nil {
 		return err
@@ -272,13 +299,13 @@ func upsertJob(ctx context.Context, db execer, j *broker.Job) error {
 	}
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO jobs (
-			id, run_id, step_id, command, dir, env, timeout_ns, needs,
-			attempt, max_attempts, status, worker_id, lease_id, lease_until,
-			exit_code, error, started_at, finished_at
+			id, run_id, step_id, command, dir, image, cpus, memory, inputs, outputs,
+			env, timeout_ns, needs, attempt, max_attempts, status, worker_id, lease_id,
+			lease_until, exit_code, error, started_at, finished_at
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8,
-			$9, $10, $11, $12, $13, $14,
-			$15, $16, $17, $18
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+			$11, $12, $13, $14, $15, $16, $17, $18,
+			$19, $20, $21, $22, $23
 		)
 		ON CONFLICT (id) DO UPDATE SET
 			attempt = EXCLUDED.attempt,
@@ -291,8 +318,10 @@ func upsertJob(ctx context.Context, db execer, j *broker.Job) error {
 			started_at = EXCLUDED.started_at,
 			finished_at = EXCLUDED.finished_at
 	`,
-		j.ID, j.RunID, j.StepID, j.Command, j.Dir, envJSON, int64(j.Timeout), needsJSON,
-		j.Attempt, j.MaxAttempts, string(j.Status), j.WorkerID, j.LeaseID, nullTime(j.LeaseUntil),
+		j.ID, j.RunID, j.StepID, j.Command, j.Dir,
+		j.Image, j.CPUs, j.Memory, inputsJSON, outputsJSON,
+		envJSON, int64(j.Timeout), needsJSON, j.Attempt, j.MaxAttempts,
+		string(j.Status), j.WorkerID, j.LeaseID, nullTime(j.LeaseUntil),
 		j.ExitCode, j.Error, nullTime(j.StartedAt), nullTime(j.FinishedAt),
 	)
 	return err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +26,9 @@ type Step struct {
 	Name    string            `yaml:"name,omitempty"`
 	Run     string            `yaml:"run"`
 	Dir     string            `yaml:"dir,omitempty"`
+	Image   string            `yaml:"image,omitempty"`
+	CPUs    string            `yaml:"cpus,omitempty"`
+	Memory  string            `yaml:"memory,omitempty"`
 	Needs   []string          `yaml:"needs,omitempty"`
 	Env     map[string]string `yaml:"env,omitempty"`
 	Timeout string            `yaml:"timeout,omitempty"`
@@ -107,6 +111,20 @@ func Build(p *Pipeline) (*Graph, error) {
 				return nil, fmt.Errorf("step %q: invalid timeout %q (want positive duration like 30s or 2m)", s.ID, s.Timeout)
 			}
 			s.ParsedTimeout = d
+		}
+		if s.CPUs != "" {
+			v, err := strconv.ParseFloat(s.CPUs, 64)
+			if err != nil || v <= 0 {
+				return nil, fmt.Errorf("step %q: invalid cpus %q (want positive number like 0.5 or 2)", s.ID, s.CPUs)
+			}
+		}
+		if s.Memory != "" {
+			if !validMemoryLimit(s.Memory) {
+				return nil, fmt.Errorf("step %q: invalid memory %q (want positive size like 256m or 1g)", s.ID, s.Memory)
+			}
+		}
+		if (s.CPUs != "" || s.Memory != "") && strings.TrimSpace(s.Image) == "" {
+			return nil, fmt.Errorf("step %q: cpus/memory limits require an image", s.ID)
 		}
 		// Deduplicate Needs while preserving deterministic order.
 		if len(s.Needs) > 1 {
@@ -193,4 +211,22 @@ func Build(p *Pipeline) (*Graph, error) {
 		Waves:      waves,
 		Order:      order,
 	}, nil
+}
+
+func validMemoryLimit(s string) bool {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" {
+		return false
+	}
+	last := s[len(s)-1]
+	num := s
+	switch last {
+	case 'b', 'k', 'm', 'g':
+		num = s[:len(s)-1]
+	}
+	if num == "" {
+		return false
+	}
+	v, err := strconv.ParseUint(num, 10, 64)
+	return err == nil && v > 0
 }

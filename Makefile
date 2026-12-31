@@ -1,4 +1,4 @@
-.PHONY: build test vet run-self pg-up pg-down
+.PHONY: build test vet proto run-self pg-up pg-down
 
 build:
 	go build -o lucid ./cmd/lucid
@@ -8,6 +8,12 @@ vet:
 
 test:
 	go test -race -v ./...
+
+proto:
+	protoc -I proto \
+		--go_out=. --go_opt=module=github.com/iabasraza/lucid \
+		--go-grpc_out=. --go-grpc_opt=module=github.com/iabasraza/lucid \
+		proto/lucid/v1/worker.proto
 
 run-self:
 	go run ./cmd/lucid run -f lucid.yaml
