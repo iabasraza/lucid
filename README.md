@@ -123,3 +123,7 @@ make vet
 make test
 make build
 ```
+
+## Architecture & Trade-offs
+
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for design notes on leases & fencing tokens, bidirectional gRPC streaming vs. HTTP polling, optional PostgreSQL recovery, non-blocking SSE fan-out, and Prometheus/OpenTelemetry observability.

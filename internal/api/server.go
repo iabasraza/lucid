@@ -12,13 +12,19 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/iabasraza/lucid/internal/broker"
 	"github.com/iabasraza/lucid/internal/dag"
+	"github.com/iabasraza/lucid/internal/observability"
 )
 
 const (
@@ -32,6 +38,7 @@ type Options struct {
 	Logger          *slog.Logger
 	WebhookSecret   string
 	DefaultPipeline string // path to pipeline YAML triggered by webhooks
+	Metrics         *observability.Metrics
 }
 
 // NewHandler builds a Gin engine serving all control, webhook, agent, and
@@ -41,20 +48,25 @@ func NewHandler(opts Options) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	metrics := opts.Metrics
+	if metrics == nil {
+		metrics = observability.NewMetrics(opts.Broker)
+	}
 	s := &server{
 		broker:          opts.Broker,
 		logger:          logger,
 		webhookSecret:   opts.WebhookSecret,
 		defaultPipeline: opts.DefaultPipeline,
+		metrics:         metrics,
 	}
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), s.slogMiddleware())
+	r.Use(gin.Recovery(), s.otelAndMetricsMiddleware())
 
 	// Observability
 	r.GET("/healthz", s.handleHealthz)
-	r.GET("/metrics", s.handleMetrics)
+	r.GET("/metrics", gin.WrapH(metrics.Handler()))
 
 	// Control API group
 	runs := r.Group("/runs")
@@ -89,38 +101,53 @@ type server struct {
 	logger          *slog.Logger
 	webhookSecret   string
 	defaultPipeline string
+	metrics         *observability.Metrics
 }
 
-func (s *server) slogMiddleware() gin.HandlerFunc {
+func (s *server) otelAndMetricsMiddleware() gin.HandlerFunc {
+	tracer := observability.Tracer()
 	return func(c *gin.Context) {
 		start := time.Now()
+
+		// Extract incoming W3C traceparent if present.
+		ctx := otel.GetTextMapPropagator().Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
+		route := c.FullPath()
+		if route == "" {
+			route = c.Request.URL.Path
+		}
+		ctx, span := tracer.Start(ctx, c.Request.Method+" "+route,
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("http.method", c.Request.Method),
+				attribute.String("http.route", route),
+			),
+		)
+		defer span.End()
+
+		c.Request = c.Request.WithContext(ctx)
 		c.Next()
+
+		status := c.Writer.Status()
+		dur := time.Since(start)
+		span.SetAttributes(attribute.Int("http.status_code", status))
+
+		s.metrics.HTTPDuration.WithLabelValues(
+			c.Request.Method,
+			route,
+			strconv.Itoa(status),
+		).Observe(dur.Seconds())
+
 		s.logger.Debug("http request",
 			"method", c.Request.Method,
 			"path", c.Request.URL.Path,
-			"status", c.Writer.Status(),
-			"duration_ms", time.Since(start).Milliseconds(),
+			"status", status,
+			"duration_ms", dur.Milliseconds(),
 		)
 	}
 }
 
 func (s *server) handleHealthz(c *gin.Context) {
 	c.String(http.StatusOK, "ok\n")
-}
-
-func (s *server) handleMetrics(c *gin.Context) {
-	st := s.broker.Stats()
-	c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	c.Status(http.StatusOK)
-	fmt.Fprintf(c.Writer, "lucid_runs_total %d\n", st.RunsTotal)
-	fmt.Fprintf(c.Writer, "lucid_runs_active %d\n", st.RunsActive)
-	fmt.Fprintf(c.Writer, "lucid_jobs_queued %d\n", st.JobsQueued)
-	fmt.Fprintf(c.Writer, "lucid_jobs_leased %d\n", st.JobsLeased)
-	fmt.Fprintf(c.Writer, "lucid_jobs_succeeded_total %d\n", st.JobsSucceeded)
-	fmt.Fprintf(c.Writer, "lucid_jobs_failed_total %d\n", st.JobsFailed)
-	fmt.Fprintf(c.Writer, "lucid_leases_requeued_total %d\n", st.LeasesRequeued)
-	fmt.Fprintf(c.Writer, "lucid_workers_seen %d\n", st.WorkersSeen)
-	fmt.Fprintf(c.Writer, "lucid_log_events_total %d\n", st.LogEventsTotal)
 }
 
 func (s *server) handleSubmitRun(c *gin.Context) {

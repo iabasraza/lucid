@@ -25,6 +25,7 @@ import (
 	"github.com/iabasraza/lucid/internal/cache"
 	"github.com/iabasraza/lucid/internal/dag"
 	"github.com/iabasraza/lucid/internal/grpcserver"
+	"github.com/iabasraza/lucid/internal/observability"
 	"github.com/iabasraza/lucid/internal/runner"
 	"github.com/iabasraza/lucid/internal/store"
 	"github.com/iabasraza/lucid/internal/web"
@@ -258,6 +259,16 @@ func newServerCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
+			shutdownTrace, err := observability.InitTracing("lucid-agent")
+			if err != nil {
+				return fmt.Errorf("init tracing: %w", err)
+			}
+			defer func() {
+				sdCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = shutdownTrace(sdCtx)
+			}()
+
 			artStore, err := artifacts.Open(artifactsDir)
 			if err != nil {
 				return fmt.Errorf("open artifact store: %w", err)
@@ -413,6 +424,16 @@ func newAgentCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
+			shutdownTrace, err := observability.InitTracing("lucid-agent")
+			if err != nil {
+				return fmt.Errorf("init tracing: %w", err)
+			}
+			defer func() {
+				sdCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = shutdownTrace(sdCtx)
+			}()
+
 			agent := worker.New(worker.Options{
 				GRPCAddr:          grpcAddr,
 				WorkerID:          workerID,
@@ -442,6 +463,16 @@ func newUICmd() *cobra.Command {
 			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+
+			shutdownTrace, err := observability.InitTracing("lucid-agent")
+			if err != nil {
+				return fmt.Errorf("init tracing: %w", err)
+			}
+			defer func() {
+				sdCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = shutdownTrace(sdCtx)
+			}()
 
 			handler, err := web.NewHandler(web.Options{APIURL: apiURL, Logger: logger})
 			if err != nil {
